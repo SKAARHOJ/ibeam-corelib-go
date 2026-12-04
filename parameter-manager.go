@@ -60,6 +60,13 @@ func (m *IBeamParameterManager) SetServerConfigPtr(configptr any) {
 	m.server.configPtr = configptr
 }
 
+func coreName(name string) string {
+	if name == "" {
+		return ""
+	}
+	return "core-" + strings.TrimPrefix(name, "core-")
+}
+
 // StartWithServer Starts the ibeam parameter routine and the GRPC server in one call. This is blocking and should be called at the end of main.
 func (m *IBeamParameterManager) StartWithServer(address string) {
 	ReloadHook() // just to be sure, this can later be called in the top of the main function to avoid duplicate logs
@@ -80,7 +87,7 @@ func (m *IBeamParameterManager) StartWithServer(address string) {
 		address = addressOverride
 	} else if env.IsSkaarOSProd() {
 		m.server.log.Trace("overriding listeningport with socket")
-		address = "/var/ibeam/sockets/" + m.server.parameterRegistry.coreInfo.Name + ".socket"
+		address = "/var/ibeam/sockets/" + coreName(m.server.parameterRegistry.coreInfo.Name) + ".socket"
 	}
 
 	if strings.HasPrefix(address, "/var/ibeam/sockets") {
