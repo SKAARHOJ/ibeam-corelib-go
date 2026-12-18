@@ -448,6 +448,59 @@ manager, registry, toManager, fromManager := ib.CreateServerWithConfig(coreInfo,
 // Schema is automatically generated and served via gRPC
 ```
 
+### Applying Config Changes Without a Restart
+
+When a client changes the config, it calls `SetCoreConfig` (or the system manager
+writes the file) and then `RestartCore`. By default that restarts the core: every
+device disconnects, and every client loses its subscription.
+
+A core that sets a reload handler keeps running instead:
+
+```go
+manager.SetConfigReloadHandler(&configMu, func(oldAny, newAny any) error {
+    oldConfig, newConfig := oldAny.(*CoreConfig), newAny.(*CoreConfig)
+    // Compare oldConfig.Devices with newConfig.Devices by DeviceID:
+    // - removed: stop its connection, then registry.UnregisterDevice(id)
+    // - added: registry.RegisterDevice(id, modelID), then connect
+    // - model changed: stop it, UnregisterDevice, register and connect again
+    // - settings changed: reconnect only that device
+    return nil
+})
+```
+
+With a handler set, `GetCoreInfo` reports `CanReloadConfig`, and Reactor sends
+`RestartCore` with `ReloadOnly`. Corelib then:
+
+1. reads the config from disk,
+2. swaps it into the struct passed to `CreateServerWithConfig`, holding `configMu`
+   for writing,
+3. calls the handler with a copy of the old config and the new one,
+4. if `SetCoreConfig` left a `.forceconfig` file, removes it and asks clients to
+   save the config, as a restart would.
+
+If the handler returns an error, corelib restarts the core, so return one for
+any change the core can not apply while running. A reload is also replaced by a
+restart if no handler is set, or if the core loaded its config itself through
+`PreLoadedConfig`.
+
+A reload that does not finish within 30 seconds is also replaced by a restart, so
+a handler that hangs, for example on a device connection that will not stop,
+cannot leave the core half reconfigured. Reload requests are applied one at a
+time, so the handler never runs twice at once. Keep it well below that limit:
+stop the connections of all changed devices together rather than one by one,
+and bound how long you wait for each.
+
+Pass the mutex the core reads its config with: corelib also holds it for reading
+while it serves `GetCoreConfig`. Pass `nil` if the core does not lock its config.
+Treat the two configs the handler receives as read only.
+
+Stop a device's own connection handling before you unregister it. Values the core
+still sends for a removed device are dropped with an error in the log. Reactor
+polls the device list, so added and removed devices show up there within a few
+seconds.
+
+`core-ibeamexample` implements this in `config-reload.go`.
+
 ## Next Steps
 
 - See practical implementations in [Examples & Patterns](examples.md)

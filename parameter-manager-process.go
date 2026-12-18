@@ -58,6 +58,10 @@ func (m *IBeamParameterManager) processParameter(address paramDimensionAddress) 
 	}
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
+	if ds.removed {
+		mlog.Debugf("processParameter: device %d was unregistered", deviceID)
+		return
+	}
 
 	m.parameterRegistry.muInfo.RLock()
 	defer m.parameterRegistry.muInfo.RUnlock()
@@ -65,7 +69,11 @@ func (m *IBeamParameterManager) processParameter(address paramDimensionAddress) 
 	m.parameterRegistry.muDetail.RLock()
 	defer m.parameterRegistry.muDetail.RUnlock()
 
-	modelID := m.parameterRegistry.getModelID(deviceID)
+	modelID, err := m.parameterRegistry.getModelIDErr(deviceID)
+	if err != nil {
+		mlog.Error(err)
+		return
+	}
 	rootDimension := ds.params[address.parameter]
 	parameterDetail := m.parameterRegistry.parameterDetail[modelID][paramID]
 

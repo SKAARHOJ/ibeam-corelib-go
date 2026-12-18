@@ -15,11 +15,6 @@ func (m *IBeamParameterManager) ingestTargetParameter(parameter *pb.Parameter) {
 	// Get Index and ID for Device and Parameter and the actual state of all parameters
 	parameterID := parameter.Id.Parameter
 	deviceID := parameter.Id.Device
-	modelIndex, err := m.parameterRegistry.getModelIDErr(deviceID)
-	if err != nil {
-		mlog.Error(err)
-		return
-	}
 
 	// Get State and the Configuration (Details) of the Parameter
 	ds := m.parameterRegistry.loadDeviceState(deviceID)
@@ -29,6 +24,16 @@ func (m *IBeamParameterManager) ingestTargetParameter(parameter *pb.Parameter) {
 	}
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
+	if ds.removed {
+		mlog.Debugf("ingestTargetParameter: device %d was unregistered, dropping set", deviceID)
+		return
+	}
+
+	modelIndex, err := m.parameterRegistry.lookupModelID(deviceID)
+	if err != nil {
+		mlog.Error(err)
+		return
+	}
 
 	m.parameterRegistry.muDetail.RLock()
 	defer m.parameterRegistry.muDetail.RUnlock()

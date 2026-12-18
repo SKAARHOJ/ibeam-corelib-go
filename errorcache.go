@@ -7,6 +7,7 @@ import (
 
 	pb "github.com/SKAARHOJ/ibeam-corelib-go/ibeam-core"
 	log "github.com/s00500/env_logger"
+	"google.golang.org/protobuf/proto"
 )
 
 var activeStatusMessages map[string]*pb.Parameter = make(map[string]*pb.Parameter) // Keep a list of active notifications
@@ -61,6 +62,29 @@ func handleStatusParam(msg *pb.Parameter, toClients chan *pb.Parameter) {
 	}
 
 	toClients <- msg
+}
+
+// resolveDeviceStatuses forgets the active statuses of a device and its parameters, and returns the messages
+// that resolve them for clients
+func resolveDeviceStatuses(deviceID uint32) (resolves []*pb.Parameter) {
+	prefix := fmt.Sprintf("device:%d:", deviceID)
+	activeStatusMessagesMu.Lock()
+	defer activeStatusMessagesMu.Unlock()
+	for key, msg := range activeStatusMessages {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		delete(activeStatusMessages, key)
+		resolve := proto.Clone(msg).(*pb.Parameter)
+		for _, val := range resolve.GetValue() {
+			if e := val.GetError(); e != nil {
+				e.Errortype = pb.CustomErrorType_Resolve
+				e.Message = ""
+			}
+		}
+		resolves = append(resolves, resolve)
+	}
+	return resolves
 }
 
 // Warning: only taking the last one... so this does not really support batching yet...

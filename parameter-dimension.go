@@ -26,6 +26,22 @@ func (pd *iBeamParameterDimension) getValue() (*ibeamParameterValueBuffer, error
 	return nil, errors.New("dimension is not a value")
 }
 
+// stopReEvaluationTimers stops the pending reevaluations of every value in this dimension and its subdimensions
+func (pd *iBeamParameterDimension) stopReEvaluationTimers() {
+	if pd.isValue() {
+		pd.value.reEvaluationTimerMu.Lock()
+		if pd.value.reEvaluationTimer != nil {
+			pd.value.reEvaluationTimer.timer.Stop()
+			pd.value.reEvaluationTimer = nil
+		}
+		pd.value.reEvaluationTimerMu.Unlock()
+		return
+	}
+	for _, sub := range pd.subDimensions {
+		sub.stopReEvaluationTimers()
+	}
+}
+
 // getSubdimensions of the Dimension
 func (pd *iBeamParameterDimension) getSubdimensions() (map[uint32]*iBeamParameterDimension, error) {
 	if !pd.isValue() {

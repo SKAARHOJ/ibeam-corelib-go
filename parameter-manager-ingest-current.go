@@ -33,10 +33,18 @@ func (m *IBeamParameterManager) ingestCurrentParameter(parameter *pb.Parameter) 
 	}
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
+	if ds.removed {
+		mlog.Debugf("ingestCurrentParameter: device %d was unregistered, dropping value", deviceID)
+		return
+	}
 	m.parameterRegistry.muDetail.RLock()
 	defer m.parameterRegistry.muDetail.RUnlock()
 
-	modelID := m.parameterRegistry.getModelID(deviceID)
+	modelID, err := m.parameterRegistry.lookupModelID(deviceID)
+	if err != nil {
+		mlog.Error(err)
+		return
+	}
 	parameterConfig := m.parameterRegistry.parameterDetail[modelID][parameterID]
 
 	// direct passthrough for system messages

@@ -1,6 +1,7 @@
 package ibeamcorelib
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -31,6 +32,10 @@ type parameterDetails map[uint32]map[uint32]*pb.ParameterDetail //Parameter Deta
 type deviceState struct {
 	mu     sync.RWMutex
 	params map[uint32]*iBeamParameterDimension
+
+	// removed is set under mu when the device is unregistered. Workers that loaded this state before it
+	// was removed must drop their message once they hold mu.
+	removed bool
 }
 
 // IBeamParameterRegistry is the storage of the core.
@@ -52,6 +57,8 @@ type IBeamParameterRegistry struct {
 	log              *log.Entry
 
 	deviceLastEvent *syncmap.Map[uint32, time.Time] //Needs to be used via getter/setter functions on registry internally
+
+	serverClientsStream chan *pb.Parameter // to clients, used to resolve the statuses of removed devices
 
 	// Options for individual Parameters or models
 	modelRateLimiter          map[uint32]uint // minimum milliseconds between commands sent
@@ -145,14 +152,14 @@ func getValues(rlog *log.Entry, dimension *iBeamParameterDimension, includeDynam
 	return values
 }
 
-func (r *IBeamParameterRegistry) getModelID(deviceID uint32) uint32 {
-	// This function assumes that mutexes are already locked
-	_, dExists := r.deviceInfos[deviceID]
-	if !dExists || deviceID == 0 {
-		r.log.Fatalf("Could not get model for device with id %v.", deviceID)
-	}
-	return r.deviceInfos[deviceID].ModelID
+// lookupModelID returns the model of a device, taking muInfo itself. Devices can be unregistered at runtime,
+// so callers must handle the error.
+func (r *IBeamParameterRegistry) lookupModelID(deviceID uint32) (uint32, error) {
+	r.muInfo.RLock()
+	defer r.muInfo.RUnlock()
+	return r.getModelIDErr(deviceID)
 }
+
 func (r *IBeamParameterRegistry) getModelIDErr(deviceID uint32) (uint32, error) {
 	// This function assumes that mutexes are already locked
 	_, dExists := r.deviceInfos[deviceID]
@@ -644,34 +651,63 @@ func (r *IBeamParameterRegistry) RegisterDeviceWithModelName(deviceID uint32, mo
 	return r.RegisterDevice(deviceID, modelID)
 }
 
-// ReRegisterDevice registers an existing device again. This allows to reset it's state and change the type of model if necessary
+// ReRegisterDevice registers a device again, resetting its state to the defaults. Use it to change the model of a
+// device. A device that is not registered yet is registered.
 // Make sure to handle the error properly
 func (r *IBeamParameterRegistry) ReRegisterDevice(deviceID, modelID uint32) error {
-	// Check for device exists
-	r.muInfo.RLock()
-	if _, exists := r.deviceInfos[deviceID]; exists {
-		r.muInfo.RUnlock()
-		return fmt.Errorf("could not re-register device with existing deviceid: %v", deviceID)
+	if deviceID == 0 {
+		return fmt.Errorf("could not re-register device: device id 0 is invalid")
 	}
-	r.muInfo.RUnlock()
 
 	r.muDetail.RLock()
-	if _, exists := r.parameterDetail[modelID]; !exists {
-		r.muDetail.RUnlock()
-		r.log.Fatalf("Could not register device for nonexistent model with id: %v", modelID)
-	}
+	_, modelExists := r.parameterDetail[modelID]
 	r.muDetail.RUnlock()
+	if !modelExists {
+		return fmt.Errorf("could not re-register device %d for nonexistent model with id: %v", deviceID, modelID)
+	}
 
-	// clear device
+	if err := r.UnregisterDevice(deviceID); err != nil && !errors.Is(err, errUnknownDevice) {
+		return err
+	}
+
+	_, err := r.RegisterDevice(deviceID, modelID)
+	return err
+}
+
+var errUnknownDevice = errors.New("unknown device")
+
+// UnregisterDevice removes a device from the core while it is running, for example after a config reload removed it.
+// Its pending reevaluations are stopped, its active statuses are resolved for clients, and values the core or
+// clients still send for it are dropped. Stop the device's own connection handling first, so it does not keep
+// sending values for it.
+func (r *IBeamParameterRegistry) UnregisterDevice(deviceID uint32) error {
+	ds := r.loadDeviceState(deviceID)
+	if ds == nil {
+		return fmt.Errorf("could not unregister device %d: %w", deviceID, errUnknownDevice)
+	}
+
+	// Lock order as in the manager workers: device state first, then muInfo
+	ds.mu.Lock()
+	ds.removed = true
+	for _, dim := range ds.params {
+		dim.stopReEvaluationTimers()
+	}
+	r.parameterValue.Delete(deviceID)
 	r.muInfo.Lock()
 	delete(r.deviceInfos, deviceID)
 	r.muInfo.Unlock()
+	ds.mu.Unlock()
 
-	r.parameterValue.Delete(deviceID)
+	r.deviceLastEvent.Delete(deviceID)
 
-	// Call register device with old ID
-	_, err := r.RegisterDevice(deviceID, modelID)
-	return err
+	for _, resolve := range resolveDeviceStatuses(deviceID) {
+		if r.serverClientsStream != nil {
+			r.serverClientsStream <- resolve
+		}
+	}
+
+	r.log.Debugf("Device '%v' unregistered", deviceID)
+	return nil
 }
 
 // RegisterDevice registers a new Device in the Registry with given DeviceID and ModelID. If the DeviceID is 0 it will be picked automatically
@@ -847,8 +883,14 @@ func (r *IBeamParameterRegistry) RegisterDevice(deviceID, modelID uint32) (uint3
 
 	r.muInfo.Lock()
 	if deviceID == 0 {
-		deviceID = uint32(len(r.deviceInfos) + 1)
+		deviceID = 1
+		for r.deviceInfos[deviceID] != nil {
+			deviceID++
+		}
 		r.log.Warnf("Automatically assigning DeviceID %d to device with model %d", deviceID, modelID)
+	} else if _, exists := r.deviceInfos[deviceID]; exists {
+		r.muInfo.Unlock()
+		return 0, fmt.Errorf("could not register device with existing deviceid: %v", deviceID)
 	}
 	r.deviceInfos[deviceID] = &pb.DeviceInfo{
 		DeviceID: deviceID,

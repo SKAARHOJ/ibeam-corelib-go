@@ -153,7 +153,15 @@ func (m *IBeamParameterManager) checkValidParameter(parameter *pb.Parameter) *pb
 	parameterID := parameter.Id.Parameter
 	parameterIndex := parameterID
 	deviceID := parameter.Id.Device
-	modelIndex := m.parameterRegistry.getModelID(deviceID)
+	modelIndex, err := m.parameterRegistry.lookupModelID(deviceID)
+	if err != nil {
+		m.log.Errorf("Invalid ID for: DeviceID %d, ParameterID %d", deviceID, parameterID)
+		return &pb.Parameter{
+			Id:    parameter.Id,
+			Error: pb.ParameterError_UnknownID,
+			Value: []*pb.ParameterValue{},
+		}
+	}
 
 	// Get State and the Configuration (Details) of the Parameter, assume mutex is locked in outer layers of parameterLoop
 	ds := m.parameterRegistry.loadDeviceState(deviceID)

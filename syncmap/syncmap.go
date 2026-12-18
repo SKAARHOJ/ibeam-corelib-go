@@ -35,3 +35,9 @@ func (m *Map[K, V]) Set(key K, value V) {
 	defer m.mu.Unlock()
 	m.m[key] = value
 }
+
+func (m *Map[K, V]) Delete(key K) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.m, key)
+}

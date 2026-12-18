@@ -143,11 +143,28 @@ deviceID, err := registry.RegisterDeviceWithModelName(deviceID, "PTZ Camera")
 
 ### Re-Registration
 
-To change a device's model or reset its state:
+To change a device's model or reset its state to the defaults:
 
 ```go
 err := registry.ReRegisterDevice(deviceID, newModelID)
 ```
+
+A device that is not registered yet is registered. An unknown model returns an
+error and leaves the device as it was.
+
+### Removing Devices
+
+Devices can be removed while the core runs, for example when a config reload
+dropped them:
+
+```go
+stopConnection(deviceID) // the core's own connection handling first
+err := registry.UnregisterDevice(deviceID)
+```
+
+This stops the device's pending reevaluations, resolves its active statuses for
+clients, and drops values or sets that still arrive for it. The device ID can be
+registered again later.
 
 ## Parameter Management
 

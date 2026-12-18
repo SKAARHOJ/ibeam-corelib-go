@@ -36,7 +36,7 @@ var modelImagePattern = regexp.MustCompile(`model\-[0-9]+\.png`)
 
 var DefaultDistributorChannelSize = 200 // Allows adjusting the default channel size of the distributors, needed for cores with large amounts of parameters
 var DistributorTimeoutSeconds int = 1   // Allows adjusting the default timeout for distributor... depends on how fast the core sends messages to reactor
-var forceConfig bool                    // Set to true if a .forceconfig file was found at startup, signals clients to save config
+var forceConfig atomic.Bool             // Set if a .forceconfig file was found at startup or on a config reload, signals clients to save config
 
 // IBeamServer implements the IbeamCoreServer interface of the generated protofile library.
 type IBeamServer struct {
@@ -47,6 +47,11 @@ type IBeamServer struct {
 	serverClientsDistributor map[chan *pb.Parameter]*SubscribeData
 	muDistributor            sync.RWMutex
 	configPtr                any // TODO: can I not make this better ? as a fix ptr ?
+	configDefaults           any // copy of the config struct before it was loaded from disk, used for reloads
+	configMu                 *sync.RWMutex
+	reloadHandler            ConfigReloadHandler
+	muReload                 sync.RWMutex // protects reloadHandler and configMu
+	reloadRunMu              sync.Mutex   // one config reload at a time
 	schemaBytes              []byte
 	imageFS                  *embed.FS
 	log                      *elog.Entry
@@ -75,29 +80,17 @@ func (s *IBeamServer) GetCoreInfo(_ context.Context, _ *pb.Empty) (*pb.CoreInfo,
 	coreInfo.ConnectedClients = uint32(len(s.serverClientsDistributor))
 	s.muDistributor.RUnlock()
 	coreInfo.SupportsLogStreaming = logStreamEnabled()
+	coreInfo.CanReloadConfig = coreInfo.CanReloadConfig || s.canReloadConfig()
 	return coreInfo, nil
 }
 
-// GetCoreInfo returns the CoreInfo of the IBeamCore
+// RestartCore restarts the core. With ReloadOnly it applies the config through the handler set with
+// SetConfigReloadHandler instead, and only restarts if that is not possible.
 func (s *IBeamServer) RestartCore(_ context.Context, ri *pb.RestartInfo) (*pb.Empty, error) {
-	// if ri.ReloadOnly {
-	// 	s.log.Warn("Reload requested via core protocol...")
-
-	// 	s.clientsSetterStream <- &pb.Parameter{
-	// 		Id: &pb.DeviceParameterID{
-	// 			Parameter: 0, // Usually I'd use parameter ID to decide here
-	// 			Device:    0,
-	// 		},
-	// 		Error: pb.ParameterError_Custom, // We need some trickery here obviously...
-
-	// 		Value: []*pb.ParameterValue{
-	// 			&pb.ParameterValue{Value: &pb.ParameterValue_Cmd{
-	// 				Cmd: pb.Command_Trigger,
-	// 			}},
-	// 		},
-	// 	}
-	// 	return &pb.Empty{}, nil
-	// }
+	if ri.GetReloadOnly() {
+		go s.reloadOrRestart()
+		return &pb.Empty{}, nil
+	}
 	go func() {
 		s.log.Warn("Restart requested via core protocol, executing...")
 		time.Sleep(time.Millisecond * 300)
@@ -124,7 +117,10 @@ func (s *IBeamServer) GetCoreConfigSchema(_ context.Context, _ *pb.Empty) (*pb.B
 
 // GetCoreConfig returns the current active configuration of the core
 func (s *IBeamServer) GetCoreConfig(_ context.Context, _ *pb.Empty) (*pb.ByteData, error) {
+	_, configMu := s.reloadSettings()
+	configMu.RLock()
 	jsonBytes, err := json.Marshal(s.configPtr)
+	configMu.RUnlock()
 	s.log.Should(err)
 	return &pb.ByteData{Data: jsonBytes}, nil
 }
@@ -499,19 +495,8 @@ func (s *IBeamServer) Subscribe(dpIDs *pb.DeviceParameterIDs, stream pb.IbeamCor
 	}
 
 	// If forceConfig flag is set, notify new client to save config
-	if forceConfig {
-		err = stream.Send(&pb.Parameter{
-			Id: &pb.DeviceParameterID{Device: 1, Parameter: 0},
-			Value: []*pb.ParameterValue{
-				{
-					Value: &pb.ParameterValue_System{
-						System: &pb.SystemMessage{
-							Messagetype: pb.SystemMessageType_SaveDeviceConfiguration,
-						},
-					},
-				},
-			},
-		})
+	if forceConfig.Load() {
+		err = stream.Send(saveConfigurationMessage())
 		log.ShouldWrap(err, "on sending forceconfig save message")
 	}
 
@@ -644,8 +629,10 @@ var PreLoadedConfig any
 // CreateServerWithDefaultModel sets up the ibeam server, parameter manager and parameter registry and allows to specify a default model
 func CreateServerWithDefaultModelAndConfig(coreInfo *pb.CoreInfo, defaultModel *pb.ModelInfo, config any) (manager *IBeamParameterManager, registry *IBeamParameterRegistry, setToManager chan<- *pb.Parameter, getFromManager <-chan *pb.Parameter) {
 	// Load configuration
+	var configDefaults any
 	if config != nil && PreLoadedConfig == nil {
 		skconfig.SetCoreName(coreInfo.Name)
+		configDefaults = copyConfig(config)
 		err := skconfig.Load(config)
 		elog.MustFatal(err)
 
@@ -660,7 +647,7 @@ func CreateServerWithDefaultModelAndConfig(coreInfo *pb.CoreInfo, defaultModel *
 		elog.Infoln("Found .forceconfig file, will notify clients to save config")
 		os.Remove(forceConfigPath)
 		if PreLoadedConfig == nil {
-			forceConfig = true // Lets not set this when we are in the preloaded (filtered) path... might change this later
+			forceConfig.Store(true) // Lets not set this when we are in the preloaded (filtered) path... might change this later
 		}
 	}
 
@@ -715,8 +702,11 @@ func CreateServerWithDefaultModelAndConfig(coreInfo *pb.CoreInfo, defaultModel *
 		clientsSetterStream:      clientsSetter,
 		serverClientsStream:      watcher,
 		serverClientsDistributor: make(map[chan *pb.Parameter]*SubscribeData),
+		configDefaults:           configDefaults,
+		configMu:                 &sync.RWMutex{},
 		log:                      sLog,
 	}
+	registry.serverClientsStream = watcher
 
 	if config != nil {
 		server.configPtr = config

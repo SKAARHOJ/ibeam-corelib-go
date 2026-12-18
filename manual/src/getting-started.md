@@ -57,7 +57,7 @@ import (
 )
 
 func main() {
-    // Must be the first thing in main: lets the core survive a live reload
+    // Must be the first thing in main: needed for restarts triggered by SIGUSR2
     ib.ReloadHook()
 
     // Define core information
@@ -335,7 +335,9 @@ Two things to know about `CreateServerWithConfig`:
 - **It overwrites your struct** with whatever is stored on disk. What you pass in
   is only the default used on first run.
 - **Config can be reloaded while the core is running.** Guard reads of the
-  global with a mutex (the `configMu` above) rather than assuming it is stable.
+  global with a mutex (the `configMu` above) rather than assuming it is stable,
+  and pass that mutex to `SetConfigReloadHandler`. See
+  [Applying Config Changes Without a Restart](core-components.md#applying-config-changes-without-a-restart).
 
 Use `DeviceID` and `ModelID` from the config when registering devices, instead
 of hardcoding them:

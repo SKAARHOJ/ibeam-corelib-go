@@ -196,7 +196,20 @@ Registers a device by model name instead of ID.
 func (r *IBeamParameterRegistry) ReRegisterDevice(deviceID, modelID uint32) error
 ```
 
-Re-registers an existing device (changes model or resets state).
+Re-registers a device: resets its state to the defaults and can change its
+model. A device that is not registered yet is registered. Returns an error for
+an unknown model.
+
+#### UnregisterDevice
+
+```go
+func (r *IBeamParameterRegistry) UnregisterDevice(deviceID uint32) error
+```
+
+Removes a device while the core runs. Its pending reevaluations stop, its active
+statuses are resolved for clients, and values or sets that still arrive for it
+are dropped. Stop the device's connection handling first. Returns an error if
+the device is not registered.
 
 ### Parameter Lookup
 
@@ -319,6 +332,23 @@ func (m *IBeamParameterManager) SetServerConfigPtr(configptr any)
 ```
 
 Update the configuration pointer after server creation.
+
+#### SetConfigReloadHandler
+
+```go
+type ConfigReloadHandler func(oldConfig, newConfig any) error
+
+func (m *IBeamParameterManager) SetConfigReloadHandler(configMu *sync.RWMutex,
+    handler ConfigReloadHandler)
+```
+
+Lets clients apply a new config without restarting the core: `GetCoreInfo`
+reports `CanReloadConfig`, and `RestartCore` with `ReloadOnly` loads the config
+from disk, swaps it into the config struct while holding `configMu`, and calls
+the handler. A handler error, or a reload without a handler, restarts the core.
+`configMu` is also held for reading in `GetCoreConfig`; pass `nil` if the core
+does not lock its config. See
+[Applying Config Changes Without a Restart](core-components.md#applying-config-changes-without-a-restart).
 
 ## Parameter Helper Functions
 
@@ -606,7 +636,9 @@ Get the IBeam protocol version.
 func RestartCore()
 ```
 
-Request core restart (works on Linux/macOS).
+Request core restart (works on Linux/macOS). The core replaces itself with a
+fresh copy of its binary, so devices reconnect and clients have to subscribe
+again. To apply a config change without that, see `SetConfigReloadHandler`.
 
 ### ReloadHook
 
@@ -614,10 +646,11 @@ Request core restart (works on Linux/macOS).
 func ReloadHook()
 ```
 
-Call this as the **first statement in `main()`**. It lets the core hand its
-listening socket to a replacement process on reload, so an update does not drop
-client connections. Omitting it is easy to miss because everything still works
-in development — it only shows up as dropped connections in production.
+Call this as the **first statement in `main()`**. On `SIGUSR2` the core starts a
+child copy of itself, and the child uses `ReloadHook` to signal the parent and
+exit, after which the parent replaces itself with a fresh copy. Called later in
+`main()`, the child runs your setup (config, device connections) before it
+exits. The restart still closes client connections: no socket is handed over.
 
 ### Device ID Filtering
 

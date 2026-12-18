@@ -4,3 +4,5 @@ manual/book
 .DS_Store
 .vscode
 .idea
+.scratchpad/
+.playwright-mcp/
